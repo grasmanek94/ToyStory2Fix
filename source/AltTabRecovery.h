@@ -27,13 +27,18 @@ namespace AltTabRecovery
             return false;
         const auto deviceMethods = Read<void**>(device, 0);
         const auto drawMethods = Read<void**>(draw, 0);
-        MEMORY_BASIC_INFORMATION deviceCode{}, drawCode{};
-        // A wrapper can load d3dim.dll without exposing native COM objects. Match
-        // both method owners instead of taking a loaded DLL as proof of the backend.
-        return deviceMethods != nullptr && drawMethods != nullptr &&
-            VirtualQuery(deviceMethods[9], &deviceCode, sizeof(deviceCode)) == sizeof(deviceCode) &&
-            VirtualQuery(drawMethods[26], &drawCode, sizeof(drawCode)) == sizeof(drawCode) &&
-            deviceCode.AllocationBase == nativeD3D && drawCode.AllocationBase == nativeDraw;
+        // A wrapper can load d3dim.dll without exposing native COM objects. Match the
+        // method owner instead of taking a loaded DLL as proof of the backend.
+        const auto ownedBy = [](void* method, HMODULE module)
+        {
+            MEMORY_BASIC_INFORMATION code{};
+            return method != nullptr && VirtualQuery(method, &code, sizeof(code)) == sizeof(code) &&
+                code.AllocationBase == module;
+        };
+        // Overlays such as Steam's replace methods in the native DirectDraw table, so the owner
+        // of TestCooperativeLevel does not identify the renderer. A native Direct3D device only
+        // works on native DirectDraw surfaces, and wrappers supply their own device methods.
+        return deviceMethods != nullptr && drawMethods != nullptr && ownedBy(deviceMethods[9], nativeD3D);
     }
 
     enum class Stage { None, CooperativeLevel, ExclusiveOwnership, DisplayMode, SurfaceQuery, SurfaceRestore, TextureReload, RenderTarget, TextureBinding, BeginScene };
@@ -63,6 +68,7 @@ namespace AltTabRecovery
         bool modeRestored = false;
         bool exclusiveReacquired = false;
         bool attempted = false;
+        bool pictureRefilled = false;
     };
     inline DWORD NativeCooperativeFlags(bool fullscreen, uint32_t initializationFlags)
     {
@@ -82,6 +88,11 @@ namespace AltTabRecovery
         int (__cdecl* recreateTexture)(uint8_t*) = nullptr;
         int32_t* cachedTextureHandle = nullptr;
         const CooperativeSettings* cooperativeSettings = nullptr;
+        // Full-screen 2D picture (menu backgrounds, loading screens): one offscreen surface,
+        // the texture handle it was made from and the native copy from the retained bitmap.
+        IDirectDrawSurface4** picture = nullptr;
+        const int32_t* pictureHandle = nullptr;
+        int (__cdecl* fillPicture)(int32_t, IDirectDrawSurface4*) = nullptr;
     };
 
     struct State
@@ -275,6 +286,16 @@ namespace AltTabRecovery
                 if (bindings.cachedTextureHandle != nullptr)
                     *bindings.cachedTextureHandle = -1;
                 needsTextureBindingReset = false;
+            }
+            // This surface is not in the texture list. Its pixels can be gone after a mode
+            // change even when IsLost reports DD_OK, so always copy the picture again.
+            if (bindings.picture != nullptr && *bindings.picture != nullptr && bindings.pictureHandle != nullptr &&
+                *bindings.pictureHandle > 0 && bindings.fillPicture != nullptr)
+            {
+                const auto picture = *bindings.picture;
+                if (picture->IsLost() == DDERR_SURFACELOST)
+                    picture->Restore();
+                result.pictureRefilled = bindings.fillPicture(*bindings.pictureHandle, picture) != 0;
             }
             return result;
         }

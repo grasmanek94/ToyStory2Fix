@@ -8,6 +8,8 @@
 #include "NativeMoleHoleSmoke.h"
 #include "SceneRenderDistance.h"
 #include "AltTabRecovery.h"
+#include "CompatKeyboardHook.h"
+#include "SetupScreenOptions.h"
 #include <MMSystem.h>
 #include <ddraw.h>
 #include <algorithm>
@@ -104,6 +106,8 @@ struct MouseLookSettings
     bool invertX = false;
     bool invertY = true; // Matches the default in ToyStory2Fix.ini.
     float sensitivity = 4.0f;
+    float remainderX = 0.0f;
+    float remainderY = 0.0f;
     POINT lastCursorPosition{};
     bool hasCursorPosition = false;
     uint32_t lastCameraMode = static_cast<uint32_t>(-1);
@@ -385,9 +389,18 @@ void ApplyMouseLook()
     if (g_mouseLook.invertX)
         mouseX = -mouseX;
 
-    const int yawDelta = static_cast<int>(std::lround(mouseX * g_mouseLook.sensitivity));
+    // Keep the fraction for the next frame: at low sensitivities rounding each frame on its
+    // own would drop slow movements completely.
+    const auto scaled = [](int pixels, float& remainder)
+    {
+        const float exact = pixels * g_mouseLook.sensitivity + remainder;
+        const int whole = static_cast<int>(exact);
+        remainder = exact - static_cast<float>(whole);
+        return whole;
+    };
+    const int yawDelta = scaled(mouseX, g_mouseLook.remainderX);
     const int pitchSign = g_mouseLook.invertY ? 1 : -1;
-    const int pitchDelta = static_cast<int>(std::lround(mouseY * g_mouseLook.sensitivity)) * pitchSign;
+    const int pitchDelta = scaled(mouseY, g_mouseLook.remainderY) * pitchSign;
 
     // g_dwVisorCameraMode is set by UpdatePlayerMovementAndAiming when the original
     // 0x400 action edge is received (Tab or right click). Mouse look only adjusts camera state.
@@ -734,6 +747,8 @@ int __fastcall InitializeNativeDrawWithAltTabSettings(uint8_t* context, void*, c
             AltTabRecovery::Read<HWND>(context, 0),
             AltTabRecovery::NativeCooperativeFlags(AltTabRecovery::Read<uint32_t>(context, 4) != 0, flags) };
         LogMessage(format("FixAltTab: captured initial cooperative flags=0x%X", g_altTabCooperativeSettings.flags));
+        if (CompatKeyboardHook::g_setHookA != nullptr || CompatKeyboardHook::g_setHookW != nullptr)
+            LogMessage("AllowAltTab: " + CompatKeyboardHook::Describe());
     }
     return result;
 }
@@ -751,11 +766,26 @@ HRESULT __cdecl BeginSceneWithAltTabRecovery()
     const auto context = *g_ppAltTabDisplayContext;
     if (!AltTabRecovery::UsesNativeModules(context, nativeD3D, GetModuleHandleA("ddraw.dll")))
     {
+        static bool reported = false;
+        if (!reported && context != nullptr)
+        {
+            const auto device = AltTabRecovery::Read<uint8_t*>(context, 0x40);
+            const auto methods = device != nullptr ? AltTabRecovery::Read<void**>(device, 0) : nullptr;
+            LogMessage("FixAltTab: recovery unavailable, not the native renderer (device from: " +
+                (methods != nullptr ? CompatKeyboardHook::ModuleName(methods[9]) : std::string("none")) + ")");
+            reported = true;
+        }
         g_altTabRecovery.ObserveContext(nullptr);
         return begin();
     }
     const auto window = AltTabRecovery::Read<HWND>(context, 0);
     const bool focused = window != nullptr && GetForegroundWindow() == window && !IsIconic(window);
+    static bool wasFocused = true;
+    if (focused != wasFocused)
+    {
+        LogMessage(focused ? "FixAltTab: game has focus again" : "FixAltTab: game lost focus");
+        wasFocused = focused;
+    }
     const auto result = g_altTabRecovery.Begin(context, g_altTabBindings, focused, begin);
     const auto& recovery = g_altTabRecovery.lastResult;
     if (recovery.attempted && (SUCCEEDED(recovery.error) || recovery.error != g_lastAltTabRecoveryError ||
@@ -765,6 +795,8 @@ HRESULT __cdecl BeginSceneWithAltTabRecovery()
             static_cast<uint32_t>(recovery.error), AltTabRecovery::StageName(recovery.stage),
             recovery.exclusiveReacquired ? 1u : 0u,
             recovery.surfaces, recovery.textures, recovery.modeRestored ? 1u : 0u, static_cast<uint32_t>(result)));
+        if (recovery.pictureRefilled)
+            LogMessage("FixAltTab: full-screen picture refilled");
         g_lastAltTabRecoveryError = recovery.error;
         g_lastAltTabRecoveryStage = recovery.stage;
     }
@@ -837,9 +869,106 @@ bool InstallAltTabRecoveryHooks(HMODULE module = GetModuleHandleW(nullptr))
     g_initializeNativeDrawAddress = originalInitializeDraw;
     g_altTabBindings = { textureCell, reinterpret_cast<int(__cdecl*)(uint8_t*)>(recreate.get_first()), cachedTexture,
         &g_altTabCooperativeSettings };
+    // Optional: menu backgrounds. Recovery itself does not depend on it.
+    auto picture = hook::module_pattern(module, "A1 ? ? ? ? 33 FF 83 C4 04 3B C7 74 0C 3B 35 ? ? ? ? 0F 84");
+    auto fill = hook::module_pattern(module, "8B 15 ? ? ? ? 52 56 E8 ? ? ? ? 83 C4 08 85 C0 75 1A A1");
+    if (picture.size() == 1 && fill.size() == 1 && *picture.get_first<uint32_t>(1) == *fill.get_first<uint32_t>(2))
+    {
+        const auto fillCall = fill.get_first<uint8_t>(8);
+        g_altTabBindings.picture = *picture.get_first<IDirectDrawSurface4**>(1);
+        g_altTabBindings.pictureHandle = *picture.get_first<int32_t*>(16);
+        g_altTabBindings.fillPicture = reinterpret_cast<int(__cdecl*)(int32_t, IDirectDrawSurface4*)>(
+            fillCall + 5 + *reinterpret_cast<int32_t*>(fillCall + 1));
+    }
+    else
+    {
+        LogMessage("FixAltTab: full-screen picture signature not found; menu backgrounds are not refilled");
+    }
     injector::MakeCALL(initializeDrawCall, InitializeNativeDrawWithAltTabSettings);
     injector::MakeCALL(frameCall, BeginSceneWithAltTabRecovery);
     injector::MakeCALL(presentCall, PresentWithAltTabRecovery);
+    return true;
+}
+
+bool g_vsync = true;
+
+HRESULT __stdcall FlipWithVSyncOption(IDirectDrawSurface4* front)
+{
+    if (!g_vsync)
+    {
+        const auto result = front->Flip(nullptr, DDFLIP_WAIT | DDFLIP_NOVSYNC);
+        // Lost surfaces must reach the native recovery; anything else gets the original flip.
+        if (SUCCEEDED(result) || result == DDERR_SURFACELOST)
+            return result;
+    }
+    return front->Flip(nullptr, DDFLIP_WAIT);
+}
+
+bool InstallVSyncOption()
+{
+    // Ghidra: FlipOrBlitDisplaySurface, primary->Flip(NULL, DDFLIP_WAIT) with EAX = primary.
+    auto flip = hook::pattern("6A 01 6A 00 50 FF 52 2C 5E C3");
+    if (flip.size() != 1)
+    {
+        LogMessage(format("VSync: option unavailable (flip pattern matches=%u)", static_cast<unsigned>(flip.size())));
+        return false;
+    }
+    // PUSH EAX; CALL FlipWithVSyncOption; two NOPs. The callee removes its argument.
+    injector::WriteMemory<uint8_t>(flip.get_first(0), 0x50, true);
+    injector::MakeCALL(flip.get_first(1), FlipWithVSyncOption);
+    injector::MakeNOP(flip.get_first(6), 2);
+    return true;
+}
+
+bool InstallFastVertexBuffers()
+{
+    // Ghidra: vertex-buffer creation adds D3DVBCAPS_SYSTEMMEMORY only for the software renderer.
+    // All transforms run on the CPU through IDirect3DVertexBuffer::ProcessVertices, so buffers in
+    // video memory cost a kernel lock and uncached reads for every batch. Use system memory always.
+    auto creation = hook::pattern("85 C0 8B 44 24 24 74 06 0C 04 89 44 24 24 A8 02");
+    if (creation.size() != 1)
+    {
+        LogMessage(format("FastVertexBuffers: skipped safely (creation pattern matches=%u)", static_cast<unsigned>(creation.size())));
+        return false;
+    }
+    injector::MakeNOP(creation.get_first(6), 2);
+    return true;
+}
+
+std::string g_iniPath;
+
+void ApplySetupScreenOptions(const SetupScreenOptions::Values& values)
+{
+    g_mouseLook.sensitivity = values.mouseSensitivity;
+    g_mouseLook.invertY = values.invertMouseY;
+    g_vsync = values.vsync;
+    WritePrivateProfileStringA("ToyStory2Fix", "MouseSensitivity", format("%.2f", values.mouseSensitivity).c_str(), g_iniPath.c_str());
+    WritePrivateProfileStringA("ToyStory2Fix", "InvertMouseY", values.invertMouseY ? "true" : "false", g_iniPath.c_str());
+    WritePrivateProfileStringA("ToyStory2Fix", "VSync", values.vsync ? "true" : "false", g_iniPath.c_str());
+}
+
+bool InstallSetupScreenOptions()
+{
+    // Ghidra: SelectScreenMode fills WNDCLASS.lpfnWndProc before RegisterClassA.
+    auto registration = hook::pattern("C7 44 24 20 ? ? ? ? 89 6C 24 24 89 6C 24 28 89 44 24 2C");
+    if (registration.size() != 1)
+    {
+        LogMessage(format("SetupScreenOptions: skipped safely (window pattern matches=%u)", static_cast<unsigned>(registration.size())));
+        return false;
+    }
+    const auto procedure = *registration.get_first<uint8_t*>(4);
+    // The paint branch loads the background bitmap before drawing the choices.
+    const auto background = procedure + 0xC1;
+    if (background[0] != 0xA1 || background[5] != 0x85 || background[6] != 0xC0)
+    {
+        LogMessage("SetupScreenOptions: skipped safely (background reference does not match)");
+        return false;
+    }
+    SetupScreenOptions::g_original = reinterpret_cast<WNDPROC>(procedure);
+    SetupScreenOptions::g_background = *reinterpret_cast<HBITMAP**>(background + 1);
+    SetupScreenOptions::g_values = { g_mouseLook.sensitivity, g_mouseLook.invertY, g_vsync };
+    SetupScreenOptions::g_apply = ApplySetupScreenOptions;
+    injector::WriteMemory(registration.get_first(4), reinterpret_cast<uint32_t>(&SetupScreenOptions::Procedure), true);
     return true;
 }
 
@@ -1013,6 +1142,20 @@ DWORD WINAPI Init(LPVOID bDelay)
     if (iniReader.ReadBoolean(INI_KEY, "FixAltTab", true) && InstallAltTabRecoveryHooks())
         LogMessage("FixAltTab: enabled (focused exclusive ownership and surface/texture recovery; native Direct3D6 only)");
 
+    if (iniReader.ReadBoolean(INI_KEY, "AllowAltTab", true))
+    {
+        LogMessage(CompatKeyboardHook::Install()
+            ? "AllowAltTab: enabled (keys blocked by the Windows IgnoreAltTab compatibility fix are passed on)"
+            : "AllowAltTab: skipped safely (user32 hook functions cannot be patched)");
+    }
+
+    if (iniReader.ReadBoolean(INI_KEY, "FastVertexBuffers", true) && InstallFastVertexBuffers())
+        LogMessage("FastVertexBuffers: enabled (vertex buffers in system memory)");
+
+    g_vsync = iniReader.ReadBoolean(INI_KEY, "VSync", true);
+    if (InstallVSyncOption())
+        LogMessage(g_vsync ? "VSync: on (original)" : "VSync: off");
+
     if (iniReader.ReadBoolean(INI_KEY, "IncreaseObjectRenderDistance", true))
     {
         const float distance = ObjectDrawDistance::SanitizeDistance(
@@ -1070,6 +1213,16 @@ DWORD WINAPI Init(LPVOID bDelay)
                 g_mouseLook.sensitivity, g_mouseLook.invertX, g_mouseLook.invertY));
         }
     }
+
+    g_iniPath = iniReader.GetIniPath();
+    if (!iniReader.ReadBoolean(INI_KEY, "MouseLook", true))
+    {
+        // Show and keep the saved values on the setup page even while mouse look is off.
+        g_mouseLook.invertY = iniReader.ReadBoolean(INI_KEY, "InvertMouseY", true);
+        g_mouseLook.sensitivity = std::clamp(iniReader.ReadFloat(INI_KEY, "MouseSensitivity", 4.0f), 0.1f, 32.0f);
+    }
+    if (iniReader.ReadBoolean(INI_KEY, "SetupScreenOptions", true) && InstallSetupScreenOptions())
+        LogMessage("SetupScreenOptions: enabled (Tab on the screen mode window)");
 
     if (iniReader.ReadBoolean(INI_KEY, "FixFramerate", true)) {
         timeGetDevCaps(&tc, sizeof(tc));

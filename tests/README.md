@@ -54,6 +54,9 @@ cl /nologo /std:c++latest /EHsc /W3 /WX /MT /Iincludes /Iexternal/hooking /Iexte
 ./build/tests/alt_tab_hooks.exe
 # Optional read-only executable signature/patch check (use your local game path):
 ./build/tests/alt_tab_hooks.exe "C:/Games/Toy Story 2/toy2.exe"
+
+cl /nologo /std:c++17 /EHsc /W3 /MT tests/windows_compat_and_setup.cpp /Fobuild/tests/windows_compat_and_setup.obj /Febuild/tests/windows_compat_and_setup.exe /link user32.lib gdi32.lib
+./build/tests/windows_compat_and_setup.exe
 ```
 
 The tests cover camera-only orbit angles, keyboard camera priority, pitch collision corrections, native fire/visor hold and press-edge behavior, keyboard coexistence, focus loss and refocus, and register replay. The button hook test replaces focus/button APIs with deterministic samples; it does not click or move the desktop cursor.
