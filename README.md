@@ -11,6 +11,9 @@ A Windows patch that fixes and enhances Toy Story 2 for the PC. This fork includ
 * Configurable portable/no-CD support for a local game installation.
 * Mouse-controlled camera orbit and visor aiming, with left-click fire and right-click visor controls.
 * Immediate skipping of the copyright and ESRB screens with Space/Jump.
+* Vertex buffers in system memory, which removes a large CPU slowdown in levels on current Windows versions.
+* Working Alt+Tab where Windows blocks it for this game, and recovery with the Steam overlay loaded.
+* A mouse and VSync options page on the game's screen mode window.
 
 ## Download and installation
 
@@ -28,13 +31,17 @@ All settings belong to the `[ToyStory2Fix]` section in `scripts\ToyStory2Fix.ini
 | `Allow32Bit` | `true` | Allow 32-bit colour resolutions regardless of the original registry setting. |
 | `FixHighResolution` | `true` | Raise matching native Direct3D surface limits to 8192 per axis (8K) and handle graphics startup failures cleanly. |
 | `FixAltTab` | `true` | Recover lost native display surfaces and textures after switching back to the game. |
+| `AllowAltTab` | `true` | Pass on Alt+Tab, Alt+Esc, Ctrl+Esc and Windows keys that the Windows IgnoreAltTab compatibility fix blocks. |
+| `FastVertexBuffers` | `true` | Create vertex buffers in system memory, as the game already does for its software renderer. |
+| `VSync` | `true` | Wait for the monitor on every fullscreen frame, as in the original game. |
+| `SetupScreenOptions` | `true` | Add a mouse and VSync page to the screen mode window (press Tab there). |
 | `IgnoreVRAM` | `true` | Ignore reported VRAM during graphics-device enumeration. |
 | `PortableGame` | `false` | When enabled, bypass the original installation-registry and CD validation for a local game copy. |
 | `SkipSplash` | `true` | Allow immediate copyright/ESRB screen skipping. |
 | `MouseLook` | `true` | Enable third-person camera orbit and visor mouse aiming. |
 | `MouseSensitivity` | `4.0` | Game-angle units per mouse pixel; range `0.1`–`32.0`. |
 | `InvertMouseX` | `false` | Invert horizontal mouse movement. |
-| `InvertMouseY` | `true` | Invert vertical mouse movement. |
+| `InvertMouseY` | `true` | Vertical direction. `true` is the usual one (mouse up looks up), `false` reverses it. |
 | `MouseButtons` | `true` | Bind left click to fire and right click to visor view. |
 | `IncreaseRenderDistance` | `true` | Increase the draw distance of level geometry. |
 | `RenderDistanceValue` | `SQRT_FLT_MAX` | Set the level render-distance threshold; see below. |
@@ -68,6 +75,22 @@ The widescreen hook also now reads actual viewport dimensions, writes the projec
 
 Recovery runs only while the game window is foreground and not minimized. If DirectDraw reports lost exclusive ownership, the fix first reapplies that display instance's original successful cooperative settings, preserving its FPU flags, before restoring surfaces. Failed recovery is retried on subsequent focused frames rather than looping indefinitely or restarting gameplay. If the exclusive game mode was lost, only the previously captured DirectDraw mode is reapplied; this does **not** replace the desktop-before-launch high-resolution/DSR workaround above. Graphics wrappers retain their own recovery policy, and unsupported executable signatures are skipped. Set `FixAltTab = false` to disable this feature independently of `FixHighResolution`.
 
+Overlays such as Steam's replace `TestCooperativeLevel` in the native DirectDraw method table. The native-renderer check therefore uses only the owner of the Direct3D device's `BeginScene`, which wrappers supply themselves. After a successful recovery the full-screen 2D picture (menu backgrounds and loading screens) is copied again from the game's retained bitmap; it is one separate offscreen surface outside the texture list.
+
+`AllowAltTab = true` handles a different problem: Windows applies its own `IgnoreAltTab` compatibility fix to `toy2.exe` on some versions. `AcGenral.dll` then installs a low-level keyboard hook that swallows the task-switching keys, so the game never loses focus. The option wraps only that hook. It is skipped if the user32 functions cannot be hotpatched.
+
+### Vertex buffers
+
+The game transforms every model on the CPU with `IDirect3DVertexBuffer::ProcessVertices`. With the hardware renderer its buffers are in video memory, so each batch takes a kernel lock and uncached reads. In one measured level view on Windows 11 with an RX 9070 XT this took about 34 ms of a 39 ms frame, while all draw calls together took 1.5 ms. The game's vertex-buffer creation already has a system-memory path for the software renderer; `FastVertexBuffers = true` always takes it. The same level then needed about 5 to 7 ms per frame with every extended draw distance enabled.
+
+### VSync
+
+`VSync = false` uses `DDFLIP_NOVSYNC` for the fullscreen flip and falls back to the original flip if the driver refuses it. `FixFramerate` still limits the game to 60 FPS.
+
+### Options on the screen mode window
+
+Press **Tab** on the screen mode window for a second page with Mouse Sensitivity, Mouse Up and Down and VSync. Arrow keys choose and change, Tab goes back. Changes apply immediately and are written to `ToyStory2Fix.ini`. The original page, its keys and its drawing are unchanged except for one hint line.
+
 ### Portable / no-CD support
 
 `PortableGame = true` skips the original install-path/CD-path registry lookup and the CD validation-file check. Keep all required game data available locally: this option does not supply files that would otherwise be read from the disc. Set it to `false` to restore the original validation.
@@ -83,6 +106,8 @@ In normal gameplay, the mouse orbits the camera without rotating Buzz, in both a
 * Original keyboard/controller bindings, including Ctrl, Tab and target-lock actions, remain available.
 * Input is sampled only while the game is focused. After focus returns, release any held mouse button before pressing it again; mouse-look sampling also resets across visor transitions.
 * `MouseLook` and `MouseButtons` can be disabled independently. `InvertMouseY` is enabled by default; set it to `false` for the opposite vertical direction.
+
+Fractions of an angle unit are carried to the next frame, so slow movements are not lost at low sensitivities.
 
 Mouse sensitivity is clamped to `0.1`–`32.0`; invalid or non-positive values use `4.0`. The mouse hooks use executable-pattern detection and disable the affected mouse feature if its required signatures do not match uniquely, rather than applying an unverified patch. Mouse behavior on other regional executables still needs testing.
 

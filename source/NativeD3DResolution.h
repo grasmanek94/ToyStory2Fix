@@ -48,6 +48,13 @@ namespace NativeD3DResolution
         // Wildcard the immediate to recognize our already-installed patch safely.
         hook::module_pattern create(module,
             "B8 ? ? ? ? 39 45 ? 0F 87 ? ? ? ? 39 45 ? 0F 87 ? ? ? ? 8B 07 8D 8D ? ? ? ?");
+        // Windows 11 26H2 has different code after MOV EAX,[EDI]. Fall back to the checks
+        // alone only when the original signature is absent; the count must still be one.
+        if (create.size() == 0)
+        {
+            create = hook::module_pattern(module,
+                "B8 ? ? ? ? 39 45 ? 0F 87 ? ? ? ? 39 45 ? 0F 87 ? ? ? ? 8B 07");
+        }
         hook::module_pattern target(module,
             "B8 ? ? ? ? 39 85 ? ? ? ? 0F 87 ? ? ? ? 39 85 ? ? ? ? 0F 87 ? ? ? ? C7 45 ? 00 00 02 00");
         Result result{ Status::SignatureMismatch, create.size(), target.size() };

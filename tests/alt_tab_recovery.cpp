@@ -184,6 +184,25 @@ int main()
     assert(state.Begin(context.data(), bindings, true, begin) == DD_OK && !state.pending);
     assert(recreated == 3 && textureSurface.lost == DD_OK);
 
+    // The full-screen picture is copied again after every recovery, even when it is not
+    // reported lost, and never without a loaded picture.
+    static unsigned pictureFills = 0;
+    Surface pictureSurface{surfaceMethods.data()};
+    auto picture = reinterpret_cast<IDirectDrawSurface4*>(&pictureSurface);
+    int32_t pictureHandle = 0;
+    bindings.picture = &picture;
+    bindings.pictureHandle = &pictureHandle;
+    bindings.fillPicture = [](int32_t handle, IDirectDrawSurface4*) { ++pictureFills; return handle == 10 ? 1 : 0; };
+    state.ObservePresent(DDERR_SURFACELOST);
+    assert(state.Begin(context.data(), bindings, true, begin) == DD_OK && pictureFills == 0 && !state.lastResult.pictureRefilled);
+    pictureHandle = 10;
+    state.ObservePresent(DDERR_SURFACELOST);
+    assert(state.Begin(context.data(), bindings, true, begin) == DD_OK && pictureFills == 1 && state.lastResult.pictureRefilled);
+    assert(pictureSurface.restores == 0);
+    pictureSurface.lost = DDERR_SURFACELOST;
+    state.ObservePresent(DDERR_SURFACELOST);
+    assert(state.Begin(context.data(), bindings, true, begin) == DD_OK && pictureFills == 2 && pictureSurface.restores == 1);
+
     state.ObservePresent(DDERR_SURFACELOST);
     target.lost = DDERR_SURFACELOST;
     target.restoreResult = DDERR_WRONGMODE;
